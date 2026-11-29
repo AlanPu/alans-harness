@@ -3,16 +3,18 @@
  * alans-harness —— 手搓的最小 agent harness（约 450 行）
  *
  * 五层结构，自上而下：
- *   1. 模型接入  callModel()  —— 换 provider 只改这一个函数
+ *   1. 模型接入  callModel()  —— 流式/非流式/mock 三个入口，共用一套渲染
  *   2. 循环      runTurn()    —— 模型请求 → 工具调用 → 再请求，直到没有工具调用
  *   3. 工具      TOOLS[]      —— 加能力就是往数组里加一项
  *   4. 权限      approve()    —— 写文件和执行命令前先问人
  *   5. 载体      main()       —— 现在是 REPL，也支持一次性执行
  *
  * 用法：
- *   node harness.ts              交互模式
+ *   node harness.ts              交互模式（默认流式）
  *   node harness.ts "你的问题"    一次性执行后退出
  *   node harness.ts --mock       不调模型，用脚本化的假模型验证循环
+ *   node harness.ts --no-stream  关掉流式，对照"等完整回复"的体验
+ *   node harness.ts --yes        跳过审批（脚本/CI 用，等于放弃保护）
  *
  * 环境变量：
  *   DEEPSEEK_API_KEY   必填（--mock 模式除外）
@@ -33,6 +35,8 @@ import { createInterface } from 'node:readline/promises'
 const argv = process.argv.slice(2)
 const MOCK = argv.includes('--mock')
 const AUTO_YES = argv.includes('--yes')
+/** 默认流式；--no-stream 走一次性返回，用来对照两者差别 */
+const STREAM = !argv.includes('--no-stream')
 const ONE_SHOT = argv.find((a) => !a.startsWith('--'))
 
 const CONFIG = {
@@ -238,100 +242,178 @@ async function log(event: Record<string, unknown>): Promise<void> {
 
 // ─────────────────────────────────────────────────────────────
 // 7. 模型接入：OpenAI 兼容的 chat/completions
-//     想换 provider（Anthropic、本地 vLLM）只需要改这个函数
+//     三个入口共用一套渲染：流式 / 非流式 / mock
+//     想换 provider（Anthropic、本地 vLLM）只需要改这一段
 // ─────────────────────────────────────────────────────────────
+
+/** 渲染层回调：模型吐出多少文字，就调用多少次 */
+type StreamSink = (text: string) => void
+
+const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms))
 
 let mockStep = 0
 
-function mockModel(): AssistantMessage {
+function mockModel(emit: StreamSink): Promise<AssistantMessage> {
   mockStep += 1
+  const call = (id: string, name: string, args: Record<string, unknown>): AssistantMessage => ({
+    role: 'assistant',
+    content: null,
+    tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+  })
+
   if (mockStep === 1) {
     // 故意越界：演示沙箱会拒绝，而错误会作为工具结果喂回模型
-    return {
-      role: 'assistant',
-      content: null,
-      tool_calls: [
-        {
-          id: 'call_mock_1',
-          type: 'function',
-          function: { name: 'read_file', arguments: JSON.stringify({ path: '../../etc/passwd' }) },
-        },
-      ],
-    }
+    return Promise.resolve(call('call_mock_1', 'read_file', { path: '../../etc/passwd' }))
   }
   if (mockStep === 2) {
-    return {
-      role: 'assistant',
-      content: null,
-      tool_calls: [
-        {
-          id: 'call_mock_2',
-          type: 'function',
-          function: { name: 'bash', arguments: JSON.stringify({ command: 'echo "hello from alans-harness"; ls -1a' }) },
-        },
-      ],
-    }
+    return Promise.resolve(call('call_mock_2', 'bash', { command: 'echo "hello from alans-harness"; ls -1a' }))
   }
   if (mockStep === 3) {
     // 有副作用的工具：交互终端里会真实触发审批弹窗
-    return {
-      role: 'assistant',
-      content: null,
-      tool_calls: [
-        {
-          id: 'call_mock_3',
-          type: 'function',
-          function: {
-            name: 'write_file',
-            arguments: JSON.stringify({
-              path: '.harness-sessions/mock-demo.txt',
-              content: '这个文件是 mock 演示写下的。\n',
-            }),
-          },
-        },
-      ],
+    return Promise.resolve(
+      call('call_mock_3', 'write_file', {
+        path: '.harness-sessions/mock-demo.txt',
+        content: '这个文件是 mock 演示写下的。\n',
+      }),
+    )
+  }
+
+  const answer =
+    '✅ 循环跑通了。刚才发生了四件事：\n' +
+    '  1. 我想读 workspace 外的文件，沙箱拒绝了 —— 工具失败不是崩溃，错误被当成结果喂回给我；\n' +
+    '  2. 我换用 bash 在 workspace 内执行，成功拿到输出；\n' +
+    '  3. 写文件这类有副作用的操作先过了审批；\n' +
+    '  4. 没有工具调用了，循环结束。\n' +
+    '把 DEEPSEEK_API_KEY 配上，接上真模型就是同一个循环。'
+
+  // mock 也按块吐字：这样不配 key 也能看到流式渲染长什么样
+  return (async () => {
+    for (let i = 0; i < answer.length; i += 6) {
+      emit(answer.slice(i, i + 6))
+      await sleep(12)
     }
-  }
-  return {
-    role: 'assistant',
-    content:
-      '✅ 循环跑通了。刚才发生了四件事：\n' +
-      '  1. 我想读 workspace 外的文件，沙箱拒绝了 —— 工具失败不是崩溃，错误被当成结果喂回给我；\n' +
-      '  2. 我换用 bash 在 workspace 内执行，成功拿到输出；\n' +
-      '  3. 写文件这类有副作用的操作先过了审批；\n' +
-      '  4. 没有工具调用了，循环结束。\n' +
-      '把 DEEPSEEK_API_KEY 配上，接上真模型就是同一个循环。',
-  }
+    return { role: 'assistant', content: answer }
+  })()
 }
 
-async function callModel(messages: Message[], tools: ToolDef[]): Promise<AssistantMessage> {
-  if (MOCK) return mockModel()
+async function callModel(messages: Message[], tools: ToolDef[], emit: StreamSink): Promise<AssistantMessage> {
+  if (MOCK) return mockModel(emit)
+  return STREAM ? streamRequest(messages, tools, emit) : plainRequest(messages, tools, emit)
+}
 
+function requestBody(messages: Message[], tools: ToolDef[], stream: boolean): string {
+  return JSON.stringify({
+    model: CONFIG.model,
+    messages,
+    tools: tools.map((t) => ({
+      type: 'function',
+      function: { name: t.name, description: t.description, parameters: t.parameters },
+    })),
+    tool_choice: 'auto',
+    stream,
+  })
+}
+
+/** 非流式：等完整响应，再把文字一次性交给渲染层 */
+async function plainRequest(messages: Message[], tools: ToolDef[], emit: StreamSink): Promise<AssistantMessage> {
+  const res = await fetch(`${CONFIG.baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${CONFIG.apiKey}` },
+    body: requestBody(messages, tools, false),
+  })
+
+  if (!res.ok) throw new Error(`模型请求失败 ${res.status}：${(await res.text()).slice(0, 500)}`)
+
+  const data = (await res.json()) as { choices: { message: AssistantMessage }[] }
+  const message = data.choices?.[0]?.message
+  if (!message) throw new Error('模型返回里没有 choices[0].message')
+  if (message.content) emit(message.content)
+  return message
+}
+
+/** 流式：逐块解析 SSE，边收边吐；工具参数同样是碎片，要拼起来 */
+async function streamRequest(messages: Message[], tools: ToolDef[], emit: StreamSink): Promise<AssistantMessage> {
   const res = await fetch(`${CONFIG.baseUrl}/chat/completions`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
       authorization: `Bearer ${CONFIG.apiKey}`,
+      accept: 'text/event-stream',
     },
-    body: JSON.stringify({
-      model: CONFIG.model,
-      messages,
-      tools: tools.map((t) => ({
-        type: 'function',
-        function: { name: t.name, description: t.description, parameters: t.parameters },
-      })),
-      tool_choice: 'auto',
-    }),
+    body: requestBody(messages, tools, true),
   })
 
-  if (!res.ok) {
-    throw new Error(`模型请求失败 ${res.status}：${(await res.text()).slice(0, 500)}`)
+  if (!res.ok) throw new Error(`模型请求失败 ${res.status}：${(await res.text()).slice(0, 500)}`)
+  if (!res.body) throw new Error('响应没有 body，无法流式读取')
+
+  const message: AssistantMessage = { role: 'assistant', content: null }
+  // 工具调用在流里是碎片：id/name 通常第一帧就给全，arguments 会被切成很多段
+  const calls = new Map<number, { id: string; name: string; args: string }>()
+
+  for await (const chunk of readSSE(res.body)) {
+    const delta = chunk?.choices?.[0]?.delta
+    if (!delta) continue
+
+    if (delta.content) {
+      message.content = (message.content ?? '') + delta.content
+      emit(delta.content)
+    }
+
+    for (const piece of delta.tool_calls ?? []) {
+      const index = piece.index ?? 0
+      const entry = calls.get(index) ?? { id: '', name: '', args: '' }
+      if (piece.id) entry.id = piece.id
+      if (piece.function?.name) entry.name += piece.function.name
+      if (piece.function?.arguments) entry.args += piece.function.arguments
+      calls.set(index, entry)
+    }
   }
 
-  const data = (await res.json()) as { choices: { message: AssistantMessage }[] }
-  const message = data.choices?.[0]?.message
-  if (!message) throw new Error('模型返回里没有 choices[0].message')
+  if (calls.size > 0) {
+    message.tool_calls = [...calls.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([index, entry]) => ({
+        id: entry.id || `call_${index}`,
+        type: 'function' as const,
+        function: { name: entry.name, arguments: entry.args },
+      }))
+  }
+
   return message
+}
+
+/** 把字节流切成一条条 `data: {...}`，遇到 [DONE] 结束 */
+async function* readSSE(body: ReadableStream<Uint8Array>): AsyncGenerator<any> {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+
+      let cut: number
+      while ((cut = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, cut).trim()
+        buffer = buffer.slice(cut + 1)
+        if (!line.startsWith('data:')) continue
+
+        const payload = line.slice(5).trim()
+        if (payload === '[DONE]') return
+        if (!payload) continue
+
+        try {
+          yield JSON.parse(payload)
+        } catch {
+          // 不完整或非 JSON 的帧直接跳过，不要中断整条流
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -369,14 +451,22 @@ async function runTurn(messages: Message[], userText: string): Promise<void> {
   await log({ type: 'user', content: userText })
 
   for (let step = 1; step <= CONFIG.maxSteps; step++) {
-    const assistant = await callModel(messages, TOOLS)
+    let wrote = false
+    const assistant = await callModel(messages, TOOLS, (text) => {
+      // 第一步的文字紧接提示符，之后每一轮都另起一行，和上一轮的工具输出分开
+      if (!wrote && step > 1) process.stdout.write('\n')
+      wrote = true
+      process.stdout.write(text)
+    })
     messages.push(assistant)
     await log({ type: 'assistant', content: assistant.content, tool_calls: assistant.tool_calls ?? [] })
 
     if (!assistant.tool_calls?.length) {
-      console.log(`\n${assistant.content ?? '(空回复)'}\n`)
+      if (!wrote) console.log(assistant.content ?? '(空回复)')
+      console.log('\n')
       return
     }
+    if (wrote) console.log()
 
     for (const call of assistant.tool_calls) {
       const result = await runTool(call)

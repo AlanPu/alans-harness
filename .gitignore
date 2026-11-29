@@ -1,3 +1,4 @@
 node_modules/
 .env
 .harness-sessions/
+.DS_Store

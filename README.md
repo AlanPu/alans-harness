@@ -1,6 +1,6 @@
 # alans-harness
 
-一个手搓的最小 agent harness：**单文件、无依赖、约 450 行**。
+一个手搓的最小 agent harness：**单文件、无依赖、约 550 行**。
 它的目的不是好用，是让你把 agent 到底在循环什么看透。
 
 ```
@@ -37,11 +37,51 @@ export HARNESS_BASE_URL=https://api.deepseek.com
 export HARNESS_MODEL=deepseek-chat
 ```
 
+## 流式输出
+
+默认走 SSE：模型吐几个字，终端就显示几个字。
+
+```ts
+for await (const chunk of readSSE(res.body)) {
+  const delta = chunk?.choices?.[0]?.delta
+  if (delta?.content) emit(delta.content)
+}
+```
+
+看起来简单，但有三个坑，每一个都在代码里：
+
+1. **SSE 是字节流，不是消息流。** 一次 `read()` 可能只拿到半行，
+   所以要自己按 `\n` 切、把残余留在缓冲里，等下一批字节补齐。
+2. **工具参数也是流式的。** `arguments` 会被切成好几段 JSON 碎片
+   （`{"comm` / `and": "ls` / ` -1"}`），必须按 `index` 累积拼完再 `JSON.parse`。
+   拼错的表现是 `参数不是合法的 JSON 对象`。
+3. **渲染要和循环解耦。** `callModel()` 只负责回调 `emit(text)`，
+   什么时候换行、什么时候接工具输出，是 `runTurn()` 的事。
+
+想对比"没有流式"是什么体验：
+
+```sh
+node harness.ts --no-stream "同一句话"   # 等完整回复，一次性打印
+```
+
+## 本地假模型（不花钱测流式）
+
+`scripts/fake-llm.mjs` 是一个只实现 `/chat/completions` 的 SSE 服务器，
+它会**故意**把工具参数切成三段发出来：
+
+```sh
+node scripts/fake-llm.mjs &
+HARNESS_BASE_URL=http://127.0.0.1:8787 DEEPSEEK_API_KEY=fake node harness.ts --yes "看看目录"
+```
+
+一次跑完同时验证三件事：流式解析、碎片拼接、工具结果回喂。
+没有 API key、不花一分钱。
+
 ## 五层分别在哪
 
 | 层 | 代码位置 | 你现在能怎么改 |
 |---|---|---|
-| 1. 模型接入 | `callModel()` | 换 provider、加流式、加 `reasoning_effort` |
+| 1. 模型接入 | `callModel()` → `streamRequest()` / `plainRequest()` | 换 provider、接新端点、单独渲染 `reasoning_content` |
 | 2. 循环 | `runTurn()` | 加最大轮次、上下文压缩、并行工具调用 |
 | 3. 工具 | `TOOLS[]` | 往数组里加一项就多一个能力 |
 | 4. 权限 | `approve()` + `resolveInWorkspace()` | 白名单、路径沙箱、按工具分级 |
@@ -50,7 +90,7 @@ export HARNESS_MODEL=deepseek-chat
 ### 循环总共就这三行逻辑
 
 ```ts
-const assistant = await callModel(messages, tools)
+const assistant = await callModel(messages, tools, emit)
 messages.push(assistant)
 if (!assistant.tool_calls?.length) return        // 没有工具调用 = 这一轮结束
 for (const call of assistant.tool_calls) {       // 有就执行，把结果塞回 messages
@@ -92,7 +132,8 @@ for (const call of assistant.tool_calls) {       // 有就执行，把结果塞�
 
 这份代码刻意留白，因为每一条都是你接下来要亲手加的东西：
 
-- 流式输出（现在是等完整回复，体感会很慢）
+- 工具结果在终端里不可见（只有 `→ bash ls -1` 一行，输出只回给模型）
+- 推理过程（`reasoning_content`）没有单独渲染
 - 上下文压缩（聊久了会撞上下文上限）
 - 失败重试与超时
 - 并行工具调用
