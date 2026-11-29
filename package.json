@@ -1,0 +1,14 @@
+{
+  "name": "alans-harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A hand-built minimal agent harness: model adapter, agent loop, tools, approval, and a CLI carrier.",
+  "scripts": {
+    "start": "node harness.ts",
+    "mock": "node harness.ts --mock"
+  },
+  "engines": {
+    "node": ">=23.6"
+  }
+}
