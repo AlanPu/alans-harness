@@ -58,10 +58,11 @@ for await (const chunk of readSSE(res.body)) {
 3. **渲染要和循环解耦。** `callModel()` 只负责回调 `emit(text)`，
    什么时候换行、什么时候接工具输出，是 `runTurn()` 的事。
 
-想对比"没有流式"是什么体验：
+想对比"没有流式"是什么体验——两条命令的唯一差别就是那个 flag：
 
 ```sh
-node harness.ts --no-stream "同一句话"   # 等完整回复，一次性打印
+node harness.ts --mock "x"                # 一个字一个字冒出来（约 1.2s）
+node harness.ts --mock --no-stream "x"    # 等完整回复，一次性出现（约 0.1s）
 ```
 
 ## 本地假模型（不花钱测流式）

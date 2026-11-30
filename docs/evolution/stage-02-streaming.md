@@ -168,3 +168,23 @@ const assistant = await callModel(messages, TOOLS, (text) => {
 
 按"最影响使用"排序，下一个应该是**工具结果可见**：现在模型看得见我、我看不见模型。
 把那行 `→ bash ls -1` 换成带结果预览的输出，改动小，收益直接。
+
+## 后续修订
+
+**2026-11-30**：`--mock` 忽略了 `--no-stream`，两条路径从未真正分开。
+
+`callModel()` 里 mock 分支写在 `STREAM` 判断之前：
+
+```ts
+if (MOCK) return mockModel(emit)                     // 永远走流式实现
+return STREAM ? streamRequest(...) : plainRequest(...)
+```
+
+而 `mockModel` 内部又固定按块吐字。结果 `--mock` 和 `--mock --no-stream`
+跑的是同一段代码，耗时都是 ~0.5s——**演示看起来完全一样**。
+
+修复：mock 内部也按 `STREAM` 分支，流式 5 字 / 30ms，非流式一次性 `emit`。
+修复后流式 ~1.26s、非流式 ~0.08s，差别才真的成立。
+
+教训：**演示路径必须和真实路径共用一个开关**。否则演示不会暴露 bug，
+反而会掩盖它——这次是作者自己都被骗过去了。

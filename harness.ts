@@ -319,7 +319,7 @@ const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms))
 
 let mockStep = 0
 
-function mockModel(emit: StreamSink): Promise<AssistantMessage> {
+async function mockModel(emit: StreamSink): Promise<AssistantMessage> {
   mockStep += 1
   const call = (id: string, name: string, args: Record<string, unknown>): AssistantMessage => ({
     role: 'assistant',
@@ -329,19 +329,17 @@ function mockModel(emit: StreamSink): Promise<AssistantMessage> {
 
   if (mockStep === 1) {
     // 故意越界：演示沙箱会拒绝，而错误会作为工具结果喂回模型
-    return Promise.resolve(call('call_mock_1', 'read_file', { path: '../../etc/passwd' }))
+    return call('call_mock_1', 'read_file', { path: '../../etc/passwd' })
   }
   if (mockStep === 2) {
-    return Promise.resolve(call('call_mock_2', 'bash', { command: 'echo "hello from alans-harness"; ls -1a' }))
+    return call('call_mock_2', 'bash', { command: 'echo "hello from alans-harness"; ls -1a' })
   }
   if (mockStep === 3) {
     // 有副作用的工具：交互终端里会真实触发审批弹窗
-    return Promise.resolve(
-      call('call_mock_3', 'write_file', {
-        path: '.harness-sessions/mock-demo.txt',
-        content: '这个文件是 mock 演示写下的。\n',
-      }),
-    )
+    return call('call_mock_3', 'write_file', {
+      path: '.harness-sessions/mock-demo.txt',
+      content: '这个文件是 mock 演示写下的。\n',
+    })
   }
 
   const answer =
@@ -352,14 +350,18 @@ function mockModel(emit: StreamSink): Promise<AssistantMessage> {
     '  4. 没有工具调用了，循环结束。\n' +
     '把 DEEPSEEK_API_KEY 配上，接上真模型就是同一个循环。'
 
-  // mock 也按块吐字：这样不配 key 也能看到流式渲染长什么样
-  return (async () => {
-    for (let i = 0; i < answer.length; i += 6) {
-      emit(answer.slice(i, i + 6))
-      await sleep(12)
-    }
+  // 和真模型对齐：--no-stream 就一次性给，流式才按块吐
+  if (!STREAM) {
+    emit(answer)
     return { role: 'assistant', content: answer }
-  })()
+  }
+
+  // 5 个字符 30ms ≈ 每秒 167 字，比真模型慢一点，刚好能看清是"一个字一个字出现"
+  for (let i = 0; i < answer.length; i += 5) {
+    emit(answer.slice(i, i + 5))
+    await sleep(30)
+  }
+  return { role: 'assistant', content: answer }
 }
 
 async function callModel(messages: Message[], tools: ToolDef[], emit: StreamSink): Promise<AssistantMessage> {
