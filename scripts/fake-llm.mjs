@@ -14,6 +14,8 @@
 import { createServer } from 'node:http'
 
 const PORT = Number(process.env.PORT ?? 8787)
+/** 假模型会调用这条命令；换成 `seq 1 20000` 可以测超长输出的截断 */
+const TOOL_COMMAND = process.env.FAKE_TOOL_COMMAND ?? 'ls -1'
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 const frame = (obj) => `data: ${JSON.stringify(obj)}\n\n`
 
@@ -88,7 +90,10 @@ const server = createServer(async (req, res) => {
       }),
     )
     await sleep(15)
-    for (const piece of ['{"comm', 'and": "ls', ' -1"}']) {
+    // 参数切成三段发出，模拟真实 SSE 里 arguments 的碎片化
+    const args = JSON.stringify({ command: TOOL_COMMAND })
+    const cut = Math.ceil(args.length / 3)
+    for (const piece of [args.slice(0, cut), args.slice(cut, cut * 2), args.slice(cut * 2)]) {
       res.write(frame({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: piece } }] } }] }))
       await sleep(15)
     }

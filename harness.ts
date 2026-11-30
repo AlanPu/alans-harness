@@ -48,6 +48,8 @@ const CONFIG = {
   /** 一次输入最多允许多少步（防止模型死循环烧钱） */
   maxSteps: 25,
   bashTimeoutMs: 60_000,
+  /** 上下文预算，用来算"用掉多少"；不参与截断，只是仪表盘 */
+  contextBudget: Number(process.env.HARNESS_CONTEXT_BUDGET ?? 128_000),
   /** 会话日志目录：模型看到的一切都必须能在这里重放 */
   sessionDir: join(process.cwd(), '.harness-sessions'),
 }
@@ -110,10 +112,73 @@ function resolveInWorkspace(p: string): string {
 
 const MAX_TOOL_OUTPUT = 30_000
 
-function truncate(s: string): string {
-  return s.length <= MAX_TOOL_OUTPUT
-    ? s
-    : `${s.slice(0, MAX_TOOL_OUTPUT)}\n\n[输出被截断，原长 ${s.length} 字符]`
+/**
+ * 交给模型之前先截断。
+ * 返回 text（模型看到的）和 originalChars（终端用来提示"你只看到了一部分"）。
+ */
+function fitForModel(raw: string): { text: string; originalChars: number | null } {
+  if (raw.length <= MAX_TOOL_OUTPUT) return { text: raw, originalChars: null }
+  return {
+    text: `${raw.slice(0, MAX_TOOL_OUTPUT)}\n\n[输出被截断：模型只收到前 ${MAX_TOOL_OUTPUT} 字符，原始 ${raw.length} 字符]`,
+    originalChars: raw.length,
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+function formatTokens(tokens: number): string {
+  return tokens < 1000 ? String(tokens) : `${(tokens / 1000).toFixed(1)}k`
+}
+
+/** 粗估 token：中文按 1 字 ≈ 0.9 token，其余按 3.5 字符 ≈ 1 token */
+function estimateTokens(messages: Message[]): number {
+  let chars = 0
+  let cjk = 0
+  for (const message of messages) {
+    const text = typeof message.content === 'string' ? message.content : ''
+    chars += text.length
+    cjk += (text.match(/[\u4e00-\u9fff]/g) ?? []).length
+    if ('tool_calls' in message && message.tool_calls) {
+      for (const call of message.tool_calls) chars += call.function.arguments.length
+    }
+  }
+  return Math.ceil(cjk * 0.9 + (chars - cjk) / 3.5)
+}
+
+/** 每轮结束报一次上下文占用；过半就变黄，提醒该做压缩了 */
+function reportContext(messages: Message[]): void {
+  const tokens = estimateTokens(messages)
+  const percent = Math.round((tokens / CONFIG.contextBudget) * 100)
+  const line = `  · 上下文 ≈ ${formatTokens(tokens)} / ${formatTokens(CONFIG.contextBudget)} (${percent}%)`
+  if (percent >= 50) {
+    console.log(`\x1b[33m${line} —— 过半了，该做压缩了\x1b[0m`)
+  } else {
+    console.log(`\x1b[2m${line}\x1b[0m`)
+  }
+}
+
+/** 终端里展示一次工具执行：耗时、体积、前几行预览、被截断就明说 */
+function renderToolResult(raw: string, elapsedMs: number, originalChars: number | null): void {
+  const lines = raw.split('\n')
+  const meta = `${lines.length} 行 · ${formatBytes(Buffer.byteLength(raw, 'utf8'))} · ${(elapsedMs / 1000).toFixed(1)}s`
+  console.log(`\x1b[2m  ← ${meta}\x1b[0m`)
+
+  for (const line of lines.slice(0, 3)) {
+    const clipped = line.length > 120 ? `${line.slice(0, 120)}…` : line
+    console.log(`\x1b[2m  │ ${clipped}\x1b[0m`)
+  }
+  if (lines.length > 3) console.log(`\x1b[2m  │ … 还有 ${lines.length - 3} 行\x1b[0m`)
+
+  if (originalChars !== null) {
+    const sentBytes = Buffer.byteLength(raw.slice(0, MAX_TOOL_OUTPUT), 'utf8')
+    console.log(
+      `\x1b[33m  ⚠ 已截断：原始 ${formatBytes(Buffer.byteLength(raw, 'utf8'))}，模型只收到 ${formatBytes(sentBytes)}\x1b[0m`,
+    )
+  }
 }
 
 function runShell(command: string): Promise<{ stdout: string; stderr: string; code: number }> {
@@ -189,7 +254,8 @@ const TOOLS: ToolDef[] = [
       if (stdout) parts.push(stdout)
       if (stderr) parts.push(`[stderr]\n${stderr}`)
       parts.push(`[exit ${code}]`)
-      return truncate(parts.join('\n'))
+      // 不在这里截断：交给 runTool 统一处理，终端才知道原样有多大
+      return parts.join('\n')
     },
   },
 ]
@@ -438,12 +504,20 @@ async function runTool(call: ToolCall): Promise<string> {
     return '用户拒绝了这次工具调用。不要重试同样的调用，换一种方式或直接问用户。'
   }
 
+  const started = Date.now()
+  let raw: string
   try {
-    return await tool.run(args)
+    raw = await tool.run(args)
   } catch (err) {
     // 工具失败不是崩溃：把错误当结果喂回模型，让它自己调整
-    return `工具执行失败：${(err as Error).message}`
+    raw = `工具执行失败：${(err as Error).message}`
   }
+  const elapsedMs = Date.now() - started
+
+  // 同一份结果，两种投影：给人看的（终端摘要）和给模型看的（可能被截断）
+  const { text, originalChars } = fitForModel(raw)
+  renderToolResult(raw, elapsedMs, originalChars)
+  return text
 }
 
 async function runTurn(messages: Message[], userText: string): Promise<void> {
@@ -464,6 +538,7 @@ async function runTurn(messages: Message[], userText: string): Promise<void> {
     if (!assistant.tool_calls?.length) {
       if (!wrote) console.log(assistant.content ?? '(空回复)')
       console.log('\n')
+      reportContext(messages)
       return
     }
     if (wrote) console.log()
@@ -476,6 +551,7 @@ async function runTurn(messages: Message[], userText: string): Promise<void> {
   }
 
   console.log(`\n[已停止] 达到最大步数 ${CONFIG.maxSteps}，可能陷入了循环。\n`)
+  reportContext(messages)
   await log({ type: 'stop', reason: 'max-steps' })
 }
 
