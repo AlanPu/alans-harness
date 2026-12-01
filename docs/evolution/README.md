@@ -21,6 +21,7 @@
 | 01 | 2026-11-29 | [最小可用 harness](./stage-01-minimal-loop.md) | 五层单文件实现，`--mock` 可无 key 端到端演示 | `stage-01` |
 | 02 | 2026-11-29 | [流式输出](./stage-02-streaming.md) | SSE 边收边显示，工具参数按碎片拼接，附本地假模型 | `stage-02` |
 | 03 | 2026-11-30 | [可观测性](./stage-03-observability.md) | 工具结果摘要、截断可见、上下文占用仪表盘 | `stage-03` |
+| 04 | 2026-12-01 | [上下文压缩](./stage-04-compaction.md) | 超阈值折叠旧轮次为摘要，两级降级 | `stage-04` |
 
 > 用标签而不是提交号做锚点：提交号会被 `amend` / `rebase` 改写，标签不会。
 > 想知道某个标签指向哪次提交，`git rev-parse stage-01`。

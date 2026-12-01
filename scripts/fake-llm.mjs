@@ -43,7 +43,30 @@ const server = createServer(async (req, res) => {
   }
 
   const body = JSON.parse(await readBody(req))
-  const hasToolResult = body.messages.some((m) => m.role === 'tool')
+
+  // 摘要请求：harness 用固定的 system prompt 调压缩，这里回一段假的摘要
+  const isSummary = (body.messages?.[0]?.content ?? '').includes('对话摘要器')
+  if (isSummary) {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '（假模型摘要）用户查看过目录，确认项目由 harness.ts、docs、scripts 组成；已执行过 ls，未决问题：无。',
+            },
+          },
+        ],
+      }),
+    )
+    return
+  }
+
+  // 只看"当前这轮"有没有用过工具：压缩会删掉旧轮次的 tool 消息，
+  // 用全局 some() 判断会误以为每轮都没用过，从而无限重跑
+  const lastUser = body.messages.map((m) => m.role).lastIndexOf('user')
+  const hasToolResult = body.messages.slice(lastUser + 1).some((m) => m.role === 'tool')
 
   // 非流式路径：一次性返回，用来对照 --no-stream
   if (!body.stream) {

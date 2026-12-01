@@ -1,6 +1,6 @@
 # alans-harness
 
-一个手搓的最小 agent harness：**单文件、无依赖、约 620 行**。
+一个手搓的最小 agent harness：**单文件、无依赖、约 750 行**。
 它的目的不是好用，是让你把 agent 到底在循环什么看透。
 
 ```
@@ -106,18 +106,71 @@ HARNESS_BASE_URL=http://127.0.0.1:8787 DEEPSEEK_API_KEY=fake node harness.ts --y
 **截断必须可见**，这是这一层最重要的设计。之前超长输出被悄悄砍到 30k 字符，
 模型收到一句"已截断"的提示，而人完全不知道——于是你会在信息不完整的前提下做判断。
 
-上下文占用超过 50% 会变黄，那是下一个阶段（压缩）的触发信号。
+上下文占用超过 50% 会变黄；到 70% 会自动压缩（见下一节），到 100% 变红。
 预算可以用 `HARNESS_CONTEXT_BUDGET` 调，默认 128k。
 
 > `estimateTokens()` 只是粗估：中文按 1 字 ≈ 0.9 token，其余按 3.5 字符 ≈ 1 token。
 > 数字和代码会低估，它够用来触发警告，不够用来做计费。
+
+## 上下文压缩
+
+聊久了上下文会满。超过预算的 70% 时，程序会把最老的几轮对话压成一段摘要：
+
+```
+  ⟳ 压缩上下文：443 → 272，折叠 12 条早期消息
+```
+
+摘要不是丢掉，而是**写进 system prompt**：
+
+```
+## 历史摘要（更早的对话已压缩）
+用户查看过目录，确认项目由 harness.ts、docs、scripts 组成；已执行过 ls，未决问题：无。
+```
+
+### 一个必须遵守的约束
+
+**切口只能落在 user 消息上。**
+
+因为一条带 `tool_calls` 的 assistant 消息，后面必须紧跟对应 id 的 tool 消息。
+从中间切开会留下"孤儿调用"，下一次请求会被 provider 直接拒绝：
+
+```
+Error: messages with role 'tool' must be a response to a preceding message with 'tool_calls'
+```
+
+所以压缩的单位是**整轮**：从第二条 user 消息往前砍，保留最近 2 轮。
+
+### 压不动就降级
+
+压完还超预算，就退一档：从"保留最近 2 轮"降到"只保留当前轮"，
+把中间所有历史都折进摘要。再压不动就直说：
+
+```
+  ⚠ 压缩后仍有 199，已只剩当前轮可保留
+```
+
+### 试一下
+
+用很小的预算能马上看到效果：
+
+```sh
+HARNESS_CONTEXT_BUDGET=600 node harness.ts --mock "一" "二" "三" "四" "五"
+```
+
+### 可调参数
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `HARNESS_CONTEXT_BUDGET` | 128000 | 预算总额 |
+| `HARNESS_COMPACT_AT` | 0.7 | 超过预算的多少比例就压 |
+| `HARNESS_KEEP_TURNS` | 2 | 压缩时保留最近几轮 |
 
 ## 五层分别在哪
 
 | 层 | 代码位置 | 你现在能怎么改 |
 |---|---|---|
 | 1. 模型接入 | `callModel()` → `streamRequest()` / `plainRequest()` | 换 provider、接新端点、单独渲染 `reasoning_content` |
-| 2. 循环 | `runTurn()` | 加最大轮次、上下文压缩、并行工具调用 |
+| 2. 循环 | `runTurn()` → `maybeCompact()` | 并行工具调用、重试、更聪明的压缩策略 |
 | 3. 工具 | `TOOLS[]` | 往数组里加一项就多一个能力 |
 | 4. 权限 | `approve()` + `resolveInWorkspace()` | 白名单、路径沙箱、按工具分级 |
 | 5. 载体 | `main()` | 换成 HTTP 服务、TUI、或嵌进别的程序 |
@@ -169,7 +222,7 @@ for (const call of assistant.tool_calls) {       // 有就执行，把结果塞�
 
 - 工具输出没有折叠/翻页，超过 3 行就只能看摘要
 - 推理过程（`reasoning_content`）没有单独渲染
-- 上下文压缩（现在只会上报占用，不会真的压）
+- 压缩只保留最近若干轮，更早的信息只剩摘要
 - 失败重试与超时
 - 并行工具调用
 - 子 agent / 任务委派

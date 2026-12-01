@@ -12,14 +12,18 @@
  * 用法：
  *   node harness.ts              交互模式（默认流式）
  *   node harness.ts "你的问题"    一次性执行后退出
+ *   node harness.ts "问题1" "问题2"  连续跑多轮（用来观察上下文压缩）
  *   node harness.ts --mock       不调模型，用脚本化的假模型验证循环
  *   node harness.ts --no-stream  关掉流式，对照"等完整回复"的体验
  *   node harness.ts --yes        跳过审批（脚本/CI 用，等于放弃保护）
  *
  * 环境变量：
- *   DEEPSEEK_API_KEY   必填（--mock 模式除外）
- *   HARNESS_BASE_URL   默认 https://api.deepseek.com
- *   HARNESS_MODEL      默认 deepseek-chat
+ *   DEEPSEEK_API_KEY        必填（--mock 模式除外）
+ *   HARNESS_BASE_URL        默认 https://api.deepseek.com
+ *   HARNESS_MODEL           默认 deepseek-chat
+ *   HARNESS_CONTEXT_BUDGET  上下文预算，默认 128000
+ *   HARNESS_COMPACT_AT      超过预算的多少比例就压缩，默认 0.7
+ *   HARNESS_KEEP_TURNS      压缩时保留最近几轮，默认 2
  */
 
 import { execFile } from 'node:child_process'
@@ -37,7 +41,9 @@ const MOCK = argv.includes('--mock')
 const AUTO_YES = argv.includes('--yes')
 /** 默认流式；--no-stream 走一次性返回，用来对照两者差别 */
 const STREAM = !argv.includes('--no-stream')
-const ONE_SHOT = argv.find((a) => !a.startsWith('--'))
+/** 所有非 flag 参数都是提示词，可以给多条：依次跑多轮 */
+const PROMPTS = argv.filter((a) => !a.startsWith('--'))
+const ONE_SHOT = PROMPTS.length > 0
 
 const CONFIG = {
   apiKey: process.env.DEEPSEEK_API_KEY ?? '',
@@ -50,11 +56,15 @@ const CONFIG = {
   bashTimeoutMs: 60_000,
   /** 上下文预算，用来算"用掉多少"；不参与截断，只是仪表盘 */
   contextBudget: Number(process.env.HARNESS_CONTEXT_BUDGET ?? 128_000),
+  /** 超过预算的这个比例就触发压缩 */
+  compactAt: Number(process.env.HARNESS_COMPACT_AT ?? 0.7),
+  /** 压缩时保留最近几轮完整对话，更早的折叠成摘要 */
+  keepTurns: Number(process.env.HARNESS_KEEP_TURNS ?? 2),
   /** 会话日志目录：模型看到的一切都必须能在这里重放 */
   sessionDir: join(process.cwd(), '.harness-sessions'),
 }
 
-const SYSTEM_PROMPT = `你是一个能动手的编程助手，运行在用户的机器上。
+const BASE_PROMPT = `你是一个能动手的编程助手，运行在用户的机器上。
 
 规则：
 - 先用工具获取事实，不要猜文件内容。
@@ -62,6 +72,16 @@ const SYSTEM_PROMPT = `你是一个能动手的编程助手，运行在用户的
 - 每次只做一件能验证的事，做完用工具验证结果。
 - 工具返回错误时，读错误信息再调整，不要重复同样的失败调用。
 - 回答用中文，简洁，不要复述工具输出。`
+
+/** 压缩产生的摘要，会拼进 system prompt；空字符串表示还没压缩过 */
+let historySummary = ''
+
+/** 同一轮里"压不动"只提示一次，避免每一步都刷屏 */
+let compactWarnedThisTurn = false
+
+function buildSystemPrompt(): string {
+  return historySummary ? `${BASE_PROMPT}\n\n## 历史摘要（更早的对话已压缩）\n${historySummary}` : BASE_PROMPT
+}
 
 // ─────────────────────────────────────────────────────────────
 // 2. 类型
@@ -154,8 +174,10 @@ function reportContext(messages: Message[]): void {
   const tokens = estimateTokens(messages)
   const percent = Math.round((tokens / CONFIG.contextBudget) * 100)
   const line = `  · 上下文 ≈ ${formatTokens(tokens)} / ${formatTokens(CONFIG.contextBudget)} (${percent}%)`
-  if (percent >= 50) {
-    console.log(`\x1b[33m${line} —— 过半了，该做压缩了\x1b[0m`)
+  if (percent >= 100) {
+    console.log(`\x1b[31m${line} —— 已超预算，模型可能直接拒绝请求\x1b[0m`)
+  } else if (percent >= 50) {
+    console.log(`\x1b[33m${line} —— 过半了，到 ${Math.round(CONFIG.compactAt * 100)}% 就会自动压缩\x1b[0m`)
   } else {
     console.log(`\x1b[2m${line}\x1b[0m`)
   }
@@ -485,7 +507,110 @@ async function* readSSE(body: ReadableStream<Uint8Array>): AsyncGenerator<any> {
 }
 
 // ─────────────────────────────────────────────────────────────
-// 8. 循环：一个 step = 一次模型请求 + 它调用的工具
+// 8. 上下文压缩：把旧轮次折叠成一段摘要
+//     只在 user 消息处下刀，保证 tool_call 和它的结果永远成对
+// ─────────────────────────────────────────────────────────────
+
+const SUMMARY_INSTRUCTION = `你是对话摘要器。把下面的对话历史压缩成一段不超过 300 字的中文摘要，供后续对话接着用。
+
+必须保留：用户的目标、已做出的关键决定、读过或改过的文件、已确认的结论、尚未解决的问题。
+不要保留：工具输出的原文、重复的中间步骤、寒暄。
+直接输出摘要正文，不要标题、不要解释。`
+
+function clip(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max)}…`
+}
+
+/** 把一段消息渲染成"给摘要器看的"文本：工具结果只留开头 */
+function renderTranscript(messages: Message[]): string {
+  const lines: string[] = []
+  for (const message of messages) {
+    if (message.role === 'user') {
+      lines.push(`用户：${clip(message.content, 500)}`)
+    } else if (message.role === 'assistant') {
+      if (message.content) lines.push(`助手：${clip(message.content, 500)}`)
+      for (const call of message.tool_calls ?? []) {
+        lines.push(`助手调用 ${call.function.name}(${clip(call.function.arguments, 200)})`)
+      }
+    } else if (message.role === 'tool') {
+      lines.push(`工具结果：${clip(message.content, 300)}`)
+    }
+  }
+  return lines.join('\n')
+}
+
+async function summarize(transcript: string): Promise<string> {
+  if (MOCK) return `（mock 摘要）已折叠 ${transcript.length} 字符的早期对话，未调用模型。`
+
+  const res = await fetch(`${CONFIG.baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${CONFIG.apiKey}` },
+    body: JSON.stringify({
+      model: CONFIG.model,
+      messages: [
+        { role: 'system', content: SUMMARY_INSTRUCTION },
+        { role: 'user', content: transcript },
+      ],
+      stream: false,
+    }),
+  })
+
+  if (!res.ok) throw new Error(`摘要请求失败 ${res.status}`)
+  const data = (await res.json()) as { choices: { message: { content?: string } }[] }
+  const text = data.choices?.[0]?.message?.content?.trim()
+  if (!text) throw new Error('摘要返回为空')
+  return text
+}
+
+/**
+ * 超过阈值就把最老的若干整轮折叠成摘要，写进 system prompt。
+ *
+ * 切口必须落在 user 消息上。一条带 tool_calls 的 assistant 后面紧跟的 tool 消息，
+ * 一旦被切开，下一次请求就会因为"工具结果对不上调用"被 provider 拒绝——
+ * 这是压缩最容易踩的坑。
+ *
+ * 压完还超预算，就退一档：从"保留最近 N 轮"降到"只保留当前轮"。
+ */
+async function maybeCompact(messages: Message[]): Promise<void> {
+  const threshold = CONFIG.contextBudget * CONFIG.compactAt
+  if (estimateTokens(messages) < threshold) return
+
+  for (const keepTurns of [...new Set([CONFIG.keepTurns, 1])]) {
+    const before = estimateTokens(messages)
+    if (before < threshold) break
+
+    const turnStarts = messages.flatMap((message, index) => (message.role === 'user' ? [index] : []))
+    const cut = turnStarts[turnStarts.length - keepTurns]
+    if (cut === undefined || cut <= 1) continue
+
+    const dropped = messages.slice(1, cut)
+    let summary: string
+    try {
+      summary = await summarize(renderTranscript(dropped))
+    } catch (err) {
+      // 压缩失败不能拖垮对话：退化成一句占位，继续跑
+      summary = `（摘要失败：${(err as Error).message}）已丢弃 ${dropped.length} 条早期消息。`
+    }
+
+    messages.splice(1, cut - 1)
+    historySummary = historySummary ? `${historySummary}\n${summary}` : summary
+    messages[0] = { role: 'system', content: buildSystemPrompt() }
+
+    console.log(
+      `\x1b[36m  ⟳ 压缩上下文：${formatTokens(before)} → ${formatTokens(estimateTokens(messages))}，折叠 ${dropped.length} 条早期消息\x1b[0m`,
+    )
+    await log({ type: 'compact', before, after: estimateTokens(messages), dropped: dropped.length, summary })
+  }
+
+  const after = estimateTokens(messages)
+  if (after >= threshold && !compactWarnedThisTurn) {
+    compactWarnedThisTurn = true
+    console.log(`\x1b[33m  ⚠ 压缩后仍有 ${formatTokens(after)}，已只剩当前轮可保留\x1b[0m`)
+  }
+}
+
+// ─────────────────────────────────────────────────────────────
+// 9. 循环：一个 step = 一次模型请求 + 它调用的工具
 // ─────────────────────────────────────────────────────────────
 
 async function runTool(call: ToolCall): Promise<string> {
@@ -523,10 +648,14 @@ async function runTool(call: ToolCall): Promise<string> {
 }
 
 async function runTurn(messages: Message[], userText: string): Promise<void> {
+  compactWarnedThisTurn = false
   messages.push({ role: 'user', content: userText })
   await log({ type: 'user', content: userText })
 
   for (let step = 1; step <= CONFIG.maxSteps; step++) {
+    // 每一步都检查一次：上一条工具结果可能刚好把上下文撑过阈值
+    await maybeCompact(messages)
+
     let wrote = false
     const assistant = await callModel(messages, TOOLS, (text) => {
       // 第一步的文字紧接提示符，之后每一轮都另起一行，和上一轮的工具输出分开
@@ -558,7 +687,7 @@ async function runTurn(messages: Message[], userText: string): Promise<void> {
 }
 
 // ─────────────────────────────────────────────────────────────
-// 9. 载体：REPL / 一次性执行
+// 10. 载体：REPL / 一次性执行
 // ─────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -569,7 +698,7 @@ async function main(): Promise<void> {
 
   await mkdir(CONFIG.sessionDir, { recursive: true })
 
-  const messages: Message[] = [{ role: 'system', content: SYSTEM_PROMPT }]
+  const messages: Message[] = [{ role: 'system', content: buildSystemPrompt() }]
   await log({ type: 'start', model: MOCK ? 'mock' : CONFIG.model, workspace: CONFIG.workspace, sessionId })
 
   console.log(`\x1b[1malans-harness\x1b[0m  模型 ${MOCK ? 'mock' : CONFIG.model} · workspace ${CONFIG.workspace}`)
@@ -578,7 +707,7 @@ async function main(): Promise<void> {
   if (!input.isTTY) {
     if (ONE_SHOT) {
       // 非交互 + 一次性：可以跑，但有副作用的工具默认会被拒绝
-      await runTurn(messages, ONE_SHOT)
+      for (const prompt of PROMPTS) await runTurn(messages, prompt)
       return
     }
     console.error('非交互环境请用 `node harness.ts "你的问题"` 一次性执行。')
@@ -589,7 +718,7 @@ async function main(): Promise<void> {
 
   if (ONE_SHOT) {
     try {
-      await runTurn(messages, ONE_SHOT)
+      for (const prompt of PROMPTS) await runTurn(messages, prompt)
     } finally {
       rl.close()
     }
@@ -604,7 +733,9 @@ async function main(): Promise<void> {
       if (!line) continue
       if (line === '/exit' || line === '/quit') break
       if (line === '/clear') {
-        messages.length = 1
+        historySummary = ''
+        messages.length = 0
+        messages.push({ role: 'system', content: buildSystemPrompt() })
         console.log('[上下文已清空]\n')
         continue
       }
